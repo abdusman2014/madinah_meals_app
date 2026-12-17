@@ -90,10 +90,9 @@ class _DealEditorState extends State<DealEditor> {
       setState(() => _error = 'Choose what the deal is for and a percent between 1 and 100.');
       return;
     }
-    final s = context.read<AppStore>();
     Navigator.pop(
       context,
-      Deal(id: s.newId('deal'), target: _target, targetId: _targetId!, percent: p),
+      Deal(id: newId(), target: _target, targetId: _targetId!, percent: p),
     );
   }
 

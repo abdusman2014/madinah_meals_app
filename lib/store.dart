@@ -1,11 +1,17 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart' hide Category;
+import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:uuid/uuid.dart';
 
 import 'models.dart';
 import 'seed.dart';
 
-/// PIN for the admin panel in this demo build.
-/// Replace with real sign-in (for example Firebase Auth) before going live.
 const String kAdminPin = '1234';
+
+const _uuid = Uuid();
+/// Generates a UUID v4 for use as a new entity ID.
+String newId() => _uuid.v4();
 
 T? _find<T>(Iterable<T> items, bool Function(T) test) {
   for (final i in items) {
@@ -14,20 +20,13 @@ T? _find<T>(Iterable<T> items, bool Function(T) test) {
   return null;
 }
 
-/// All app data and rules live here. Screens only read from it and call it.
-///
-/// In this first version everything is kept in memory (it resets when the app
-/// restarts) and customer, admin and rider screens share one device. Moving
-/// this class onto a real backend (Firebase) is the next step: the screens
-/// would not need to change much.
 class AppStore extends ChangeNotifier {
   AppStore();
 
-  factory AppStore.seeded() {
-    final s = AppStore();
-    seedStore(s);
-    return s;
-  }
+  SupabaseClient get _db => Supabase.instance.client;
+
+  bool loading = true;
+  String? loadError;
 
   final List<Restaurant> restaurants = [];
   final List<Category> categories = [];
@@ -45,10 +44,93 @@ class AppStore extends ChangeNotifier {
   Customer? customer;
   Rider? rider;
 
-  int _seq = 100;
-  int _orderNo = 1000;
+  RealtimeChannel? _ordersChannel;
 
-  String newId(String prefix) => '$prefix${_seq++}';
+  /// Executes a fire-and-forget Supabase write. Supabase query builders are
+  /// lazy — they only run when awaited or chained. Calling .catchError() here
+  /// is what actually triggers the HTTP request.
+  void _write(Future<dynamic> future) {
+    future.catchError((Object e) => debugPrint('[Supabase write] $e'));
+  }
+
+  Future<void> init() async {
+    try {
+      final existing = await _db.from('restaurants').select('id');
+      if (existing.isEmpty) await seedDatabase(_db);
+      await _loadAll();
+      _subscribeToOrders();
+    } catch (e) {
+      loadError = e.toString();
+    }
+    loading = false;
+    notifyListeners();
+  }
+
+  Future<void> _loadAll() async {
+    final results = await Future.wait<dynamic>([
+      _db.from('restaurants').select(),
+      _db.from('categories').select(),
+      _db.from('dishes').select(),
+      _db.from('deals').select(),
+      _db.from('customers').select(),
+      _db.from('riders').select(),
+      _db.from('settings').select().single(),
+      _db
+          .from('orders')
+          .select('*, order_lines(*)')
+          .order('created_at', ascending: false),
+    ]);
+
+    restaurants
+      ..clear()
+      ..addAll((results[0] as List).map((j) => Restaurant.fromJson(j as Map<String, dynamic>)));
+    categories
+      ..clear()
+      ..addAll((results[1] as List).map((j) => Category.fromJson(j as Map<String, dynamic>)));
+    dishes
+      ..clear()
+      ..addAll((results[2] as List).map((j) => Dish.fromJson(j as Map<String, dynamic>)));
+    deals
+      ..clear()
+      ..addAll((results[3] as List).map((j) => Deal.fromJson(j as Map<String, dynamic>)));
+    customers
+      ..clear()
+      ..addAll((results[4] as List).map((j) => Customer.fromJson(j as Map<String, dynamic>)));
+    riders
+      ..clear()
+      ..addAll((results[5] as List).map((j) => Rider.fromJson(j as Map<String, dynamic>)));
+    settings = Settings.fromJson(results[6] as Map<String, dynamic>);
+    orders
+      ..clear()
+      ..addAll(
+          (results[7] as List).map((j) => Order.fromSupabase(j as Map<String, dynamic>)));
+  }
+
+  void _subscribeToOrders() {
+    _ordersChannel = _db
+        .channel('public:orders')
+        .onPostgresChanges(
+          event: PostgresChangeEvent.all,
+          schema: 'public',
+          table: 'orders',
+          callback: (_) => _reloadOrders(),
+        )
+        .subscribe();
+  }
+
+  Future<void> _reloadOrders() async {
+    try {
+      final data = await _db
+          .from('orders')
+          .select('*, order_lines(*)')
+          .order('created_at', ascending: false);
+      orders
+        ..clear()
+        ..addAll(
+            (data as List).map((j) => Order.fromSupabase(j as Map<String, dynamic>)));
+      notifyListeners();
+    } catch (_) {}
+  }
 
   // ---------- lookups ----------
 
@@ -59,12 +141,10 @@ class AppStore extends ChangeNotifier {
   Order? orderById(String id) => _find(orders, (o) => o.id == id);
 
   String restaurantName(String id) => restaurantById(id)?.name ?? 'Unassigned';
-
   String restaurantNamesFor(Order o) => o.byRestaurant.keys.map(restaurantName).join(', ');
+  int dishCountOf(String restaurantId) =>
+      dishes.where((d) => d.restaurantId == restaurantId).length;
 
-  int dishCountOf(String restaurantId) => dishes.where((d) => d.restaurantId == restaurantId).length;
-
-  /// A dish can be ordered when it is switched on AND its restaurant is open.
   bool isOrderable(Dish d) {
     final r = restaurantById(d.restaurantId);
     return d.available && r != null && r.active;
@@ -76,8 +156,9 @@ class AppStore extends ChangeNotifier {
     final p = phone.replaceAll(RegExp(r'[^0-9+]'), '');
     Customer? c = _find(customers, (x) => x.phone == p);
     if (c == null) {
-      c = Customer(id: newId('c'), name: name.trim(), phone: p);
+      c = Customer(id: newId(), name: name.trim(), phone: p);
       customers.add(c);
+      _write(_db.from('customers').upsert(c.toJson()));
     }
     customer = c;
     role = Role.customer;
@@ -108,7 +189,6 @@ class AppStore extends ChangeNotifier {
 
   // ---------- pricing ----------
 
-  /// Best active deal percent for a dish (deals do not stack).
   double dealPercent(Dish d) {
     double best = 0;
     for (final deal in deals) {
@@ -129,7 +209,6 @@ class AppStore extends ChangeNotifier {
 
   String dealLabel(Deal d) => '${qtyText(d.percent)}% off ${targetName(d)}';
 
-  /// Orders that count towards loyalty (cancelled ones do not).
   int ordersCount(String customerId) =>
       orders.where((o) => o.customerId == customerId && o.status != OrderStatus.cancelled).length;
 
@@ -137,7 +216,6 @@ class AppStore extends ChangeNotifier {
       .where((o) => o.customerId == customerId && o.status == OrderStatus.delivered)
       .fold<double>(0, (a, o) => a + o.total));
 
-  /// How many more orders before the rewarded one. 0 means the NEXT order is rewarded.
   int ordersBeforeReward() {
     final every = settings.loyaltyEvery;
     final c = customer;
@@ -201,7 +279,6 @@ class AppStore extends ChangeNotifier {
   // ---------- cart ----------
 
   double qtyOf(String dishId) => cart[dishId] ?? 0;
-
   double stepFor(Dish d) => d.unit == 'kg' ? 0.5 : 1;
 
   void setQty(Dish d, double q) {
@@ -213,7 +290,6 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Puts the dishes of an old order back in the cart. Returns how many were added.
   int reorder(Order o) {
     int added = 0;
     for (final l in o.lines) {
@@ -229,21 +305,54 @@ class AppStore extends ChangeNotifier {
 
   // ---------- orders ----------
 
-  Order? placeOrder({
+  /// Places an order. Returns the saved Order with its DB-assigned number, or
+  /// null if the cart is empty / no customer is logged in.
+  Future<Order?> placeOrder({
     required String placeType,
     required String place,
     required String detail,
     required String timing,
     required String payment,
     required String notes,
-  }) {
+  }) async {
     final c = customer;
     if (c == null || cart.isEmpty) return null;
     final q = quote();
     if (q.lines.isEmpty) return null;
+
+    final orderId = newId();
+
+    // Insert order row (number is auto-assigned by Postgres)
+    final inserted = await _db
+        .from('orders')
+        .insert({
+          'id': orderId,
+          'customer_id': c.id,
+          'customer_name': c.name,
+          'customer_phone': c.phone,
+          'place_type': placeType,
+          'place': place,
+          'detail': detail,
+          'timing': timing,
+          'payment': payment,
+          'notes': notes,
+          'subtotal': q.subtotal,
+          'deal_savings': q.dealSavings,
+          'loyalty_discount': q.loyaltyDiscount,
+          'delivery_fee': q.deliveryFee,
+          'status': 'placed',
+        })
+        .select()
+        .single();
+
+    // Insert all order lines
+    await _db.from('order_lines').insert([
+      for (final l in q.lines) l.toJson(orderId: orderId),
+    ]);
+
     final o = Order(
-      id: newId('o'),
-      number: ++_orderNo,
+      id: orderId,
+      number: (inserted['number'] as num).toInt(),
       customerId: c.id,
       customerName: c.name,
       customerPhone: c.phone,
@@ -258,8 +367,9 @@ class AppStore extends ChangeNotifier {
       dealSavings: q.dealSavings,
       loyaltyDiscount: q.loyaltyDiscount,
       deliveryFee: q.deliveryFee,
-      createdAt: DateTime.now(),
+      createdAt: DateTime.parse(inserted['created_at'] as String),
     );
+
     orders.insert(0, o);
     cart.clear();
     notifyListeners();
@@ -269,11 +379,13 @@ class AppStore extends ChangeNotifier {
   void setStatus(Order o, OrderStatus s) {
     o.status = s;
     notifyListeners();
+    _write(_db.from('orders').update({'status': s.name}).eq('id', o.id));
   }
 
   void assignRider(Order o, String? riderId) {
     o.riderId = riderId;
     notifyListeners();
+    _write(_db.from('orders').update({'rider_id': riderId}).eq('id', o.id));
   }
 
   // ---------- admin: menu ----------
@@ -286,17 +398,31 @@ class AppStore extends ChangeNotifier {
       dishes.add(d);
     }
     notifyListeners();
+    _write(_db.from('dishes').upsert(d.toJson()));
   }
 
   void deleteDish(Dish d) {
     dishes.removeWhere((x) => x.id == d.id);
     cart.remove(d.id);
     notifyListeners();
+    _write(_db.from('dishes').delete().eq('id', d.id));
   }
 
   void setAvailable(Dish d, bool v) {
     d.available = v;
     notifyListeners();
+    _write(_db.from('dishes').update({'available': v}).eq('id', d.id));
+  }
+
+  /// Uploads image bytes to Supabase Storage and returns the public URL.
+  Future<String> uploadDishImage(String dishId, List<int> bytes) async {
+    final path = '$dishId.jpg';
+    await _db.storage.from('dish-images').uploadBinary(
+      path,
+      Uint8List.fromList(bytes),
+      fileOptions: const FileOptions(upsert: true, contentType: 'image/jpeg'),
+    );
+    return _db.storage.from('dish-images').getPublicUrl(path);
   }
 
   // ---------- admin: deals ----------
@@ -309,23 +435,28 @@ class AppStore extends ChangeNotifier {
       deals.add(d);
     }
     notifyListeners();
+    _write(_db.from('deals').upsert(d.toJson()));
   }
 
   void deleteDeal(Deal d) {
     deals.removeWhere((x) => x.id == d.id);
     notifyListeners();
+    _write(_db.from('deals').delete().eq('id', d.id));
   }
 
   void setDealActive(Deal d, bool v) {
     d.active = v;
     notifyListeners();
+    _write(_db.from('deals').update({'active': v}).eq('id', d.id));
   }
 
   // ---------- admin: restaurants ----------
 
   void addRestaurant(String name, String phone, String address) {
-    restaurants.add(Restaurant(id: newId('r'), name: name, phone: phone, address: address));
+    final r = Restaurant(id: newId(), name: name, phone: phone, address: address);
+    restaurants.add(r);
     notifyListeners();
+    _write(_db.from('restaurants').insert(r.toJson()));
   }
 
   void editRestaurant(Restaurant r, String name, String phone, String address) {
@@ -333,14 +464,15 @@ class AppStore extends ChangeNotifier {
     r.phone = phone;
     r.address = address;
     notifyListeners();
+    _write(_db.from('restaurants').update({'name': name, 'phone': phone, 'address': address}).eq('id', r.id));
   }
 
   void setRestaurantActive(Restaurant r, bool v) {
     r.active = v;
     notifyListeners();
+    _write(_db.from('restaurants').update({'active': v}).eq('id', r.id));
   }
 
-  /// Cost of everything this restaurant cooked for delivered orders.
   double deliveredCost(String restaurantId) {
     double t = 0;
     for (final o in orders) {
@@ -357,17 +489,27 @@ class AppStore extends ChangeNotifier {
   void payRestaurant(Restaurant r) {
     r.paid = deliveredCost(r.id);
     notifyListeners();
+    _write(_db.from('restaurants').update({'paid': r.paid}).eq('id', r.id));
   }
 
   // ---------- admin: riders and settings ----------
 
   void addRider(String name, String phone) {
-    riders.add(Rider(id: newId('rd'), name: name, phone: phone));
+    final r = Rider(id: newId(), name: name, phone: phone);
+    riders.add(r);
     notifyListeners();
+    _write(_db.from('riders').insert(r.toJson()));
   }
 
   void updateSettings(Settings s) {
     settings = s;
     notifyListeners();
+    _write(_db.from('settings').update(s.toJson()).eq('id', 1));
+  }
+
+  @override
+  void dispose() {
+    _ordersChannel?.unsubscribe();
+    super.dispose();
   }
 }

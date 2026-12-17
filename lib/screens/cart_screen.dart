@@ -22,6 +22,7 @@ class _CartScreenState extends State<CartScreen> {
   String _placeType = 'hotel';
   String _timing = 'asap';
   String _payment = 'cash';
+  bool _placing = false;
 
   @override
   void dispose() {
@@ -32,8 +33,7 @@ class _CartScreenState extends State<CartScreen> {
     super.dispose();
   }
 
-  void _submit() {
-    final s = context.read<AppStore>();
+  Future<void> _submit() async {
     if (_place.text.trim().isEmpty) {
       toast(context, 'Please tell us where to deliver.');
       return;
@@ -42,18 +42,28 @@ class _CartScreenState extends State<CartScreen> {
       toast(context, 'Please enter the delivery time.');
       return;
     }
-    final o = s.placeOrder(
-      placeType: _placeType,
-      place: _place.text.trim(),
-      detail: _detail.text.trim(),
-      timing: _timing == 'asap' ? 'As soon as possible' : 'At ${_time.text.trim()}',
-      payment: _payment,
-      notes: _notes.text.trim(),
-    );
-    if (o == null) return;
-    _notes.clear();
-    toast(context, 'Order #${o.number} placed. We will confirm shortly.');
-    widget.onPlaced();
+    setState(() => _placing = true);
+    final s = context.read<AppStore>();
+    try {
+      final o = await s.placeOrder(
+        placeType: _placeType,
+        place: _place.text.trim(),
+        detail: _detail.text.trim(),
+        timing: _timing == 'asap' ? 'As soon as possible' : 'At ${_time.text.trim()}',
+        payment: _payment,
+        notes: _notes.text.trim(),
+      );
+      if (!mounted) return;
+      if (o == null) return;
+      _notes.clear();
+      toast(context, 'Order #${o.number} placed. We will confirm shortly.');
+      widget.onPlaced();
+    } catch (e) {
+      if (!mounted) return;
+      toast(context, 'Failed to place order. Please try again.');
+    } finally {
+      if (mounted) setState(() => _placing = false);
+    }
   }
 
   @override
@@ -202,8 +212,14 @@ class _CartScreenState extends State<CartScreen> {
         ),
         const SizedBox(height: 16),
         FilledButton.icon(
-          onPressed: _submit,
-          icon: const Icon(Icons.check),
+          onPressed: _placing ? null : _submit,
+          icon: _placing
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.check),
           label: Text('Place order - ${money(q.total)}'),
         ),
         const SizedBox(height: 24),

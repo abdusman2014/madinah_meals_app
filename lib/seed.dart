@@ -1,47 +1,48 @@
+import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:uuid/uuid.dart';
+
 import 'models.dart';
-import 'store.dart';
 
-/// Starting data: the Diwan Al Medinah menu (prices from their printed menu).
-///
-/// Please check every price against the restaurant before going live.
-/// "cost" (what we pay the restaurant) is a PLACEHOLDER of 80% of the price.
-/// Set the real agreed cost for each dish in Admin > Menu.
-void seedStore(AppStore s) {
-  s.restaurants.addAll([
-    Restaurant(
-      id: 'r1',
-      name: 'Diwan Al Medinah Restaurant',
-      phone: '966556412369',
-      address: 'Tareek Qurban, near Bilal Masjid, Madinah',
-    ),
-    // Example second partner so you can test moving dishes between kitchens.
-    Restaurant(id: 'r2', name: 'Partner Kitchen 2 (example)'),
+const _uuid = Uuid();
+
+/// Inserts the starting menu, riders and one demo deal into Supabase.
+/// Called only once when the restaurants table is empty.
+Future<void> seedDatabase(SupabaseClient db) async {
+  await db.from('restaurants').insert([
+    {
+      'id': 'r1',
+      'name': 'Diwan Al Medinah Restaurant',
+      'phone': '966556412369',
+      'address': 'Tareek Qurban, near Bilal Masjid, Madinah',
+    },
+    {'id': 'r2', 'name': 'Partner Kitchen 2 (example)', 'phone': '', 'address': ''},
   ]);
 
-  s.categories.addAll(const [
-    Category('karahi', 'Karahi & Handi'),
-    Category('bbq', 'Bar B Que'),
-    Category('arabic', 'Arabic Food'),
-    Category('rice', 'Rice & Biryani'),
-    Category('breakfast', 'Breakfast'),
-    Category('curries', 'Curries'),
-    Category('sweets', 'Salad & Sweets'),
-    Category('drinks', 'Drinks'),
+  await db.from('categories').insert([
+    {'id': 'karahi', 'name': 'Karahi & Handi'},
+    {'id': 'bbq', 'name': 'Bar B Que'},
+    {'id': 'arabic', 'name': 'Arabic Food'},
+    {'id': 'rice', 'name': 'Rice & Biryani'},
+    {'id': 'breakfast', 'name': 'Breakfast'},
+    {'id': 'curries', 'name': 'Curries'},
+    {'id': 'sweets', 'name': 'Salad & Sweets'},
+    {'id': 'drinks', 'name': 'Drinks'},
   ]);
 
+  final dishes = <Map<String, dynamic>>[];
   void add(String cat, String name, double price, {String unit = ''}) {
-    s.dishes.add(Dish(
-      id: s.newId('d'),
-      name: name,
-      categoryId: cat,
-      restaurantId: 'r1',
-      price: price,
-      cost: r2(price * 0.8),
-      unit: unit,
-    ));
+    dishes.add({
+      'id': _uuid.v4(),
+      'name': name,
+      'category_id': cat,
+      'restaurant_id': 'r1',
+      'price': price,
+      'cost': r2(price * 0.8),
+      'unit': unit,
+    });
   }
 
-  // Karahi & Handi (price per kg)
+  // Karahi & Handi (per kg)
   add('karahi', 'Mutton Karahi', 120, unit: 'kg');
   add('karahi', 'Mutton White Karahi', 120, unit: 'kg');
   add('karahi', 'Mutton Achari Karahi', 120, unit: 'kg');
@@ -132,16 +133,14 @@ void seedStore(AppStore s) {
   add('drinks', 'Cold Drink', 3);
   add('drinks', 'Water', 1);
 
-  // One example deal so the home screen shows something.
-  s.deals.add(Deal(
-    id: 'deal1',
-    target: DealTarget.category,
-    targetId: 'breakfast',
-    percent: 10,
-  ));
+  await db.from('dishes').insert(dishes);
 
-  s.riders.addAll([
-    Rider(id: 'rd1', name: 'Rider 1'),
-    Rider(id: 'rd2', name: 'Rider 2'),
+  await db.from('deals').insert([
+    {'id': 'deal1', 'target': 'category', 'target_id': 'breakfast', 'percent': 10},
+  ]);
+
+  await db.from('riders').insert([
+    {'id': 'rd1', 'name': 'Rider 1', 'phone': ''},
+    {'id': 'rd2', 'name': 'Rider 2', 'phone': ''},
   ]);
 }
